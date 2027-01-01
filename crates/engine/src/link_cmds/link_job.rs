@@ -387,18 +387,30 @@ mod tests {
         command
     }
 
-    /// Wait until the cook has written its whole pid line while it is still running, so it can be
-    /// stopped. Returns false if the cook ended first or the pid never appeared. The caller stops and
-    /// joins the worker either way, then asserts this.
-    fn wait_for_pid<T>(pid: &Path, worker: &std::thread::JoinHandle<T>) -> bool {
+    /// Whether the cook has written its whole pid line
+    fn pid_written(pid: &Path) -> bool {
+        std::fs::read_to_string(pid).is_ok_and(|text| text.ends_with('\n'))
+    }
+
+    /// Wait until the cook has written its whole pid line, or `finished` reports the worker has ended.
+    /// Returns whether the line is there afterwards, so a cook that ended after writing it still
+    /// counts, as a deadline run does.
+    fn wait_for_pid(pid: &Path, finished: impl Fn() -> bool) -> bool {
         let give_up_at = Instant::now() + READY_TIMEOUT;
-        while std::fs::read_to_string(pid).map_or(true, |text| !text.ends_with('\n')) {
-            if worker.is_finished() || Instant::now() >= give_up_at {
-                return false;
+        while !pid_written(pid) {
+            if finished() || Instant::now() >= give_up_at {
+                break;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        !worker.is_finished()
+        pid_written(pid)
+    }
+
+    /// Wait until the cook has written its pid while it is still running, so a stop hits a live cook.
+    /// Returns false if the cook ended first or the pid never appeared. The caller stops and joins the
+    /// worker either way, then asserts this.
+    fn wait_for_live_pid(pid: &Path, finished: impl Fn() -> bool + Copy) -> bool {
+        wait_for_pid(pid, finished) && !finished()
     }
 
     /// The cook's process is gone: ended and reaped, not left as a zombie
@@ -442,6 +454,21 @@ mod tests {
         assert!(error.contains("canceled"), "a refused cook says so: {error}");
     }
 
+    /// A worker that has ended, joined before the check, so nothing races the observer: a deadline
+    /// run accepts its complete pid, but a live stop needs a cook that is still running.
+    #[test]
+    fn a_finished_worker_with_a_pid_is_ready_for_a_deadline_but_not_for_a_live_stop() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid = dir.path().join("finished.pid");
+        let worker_pid = pid.clone();
+        let worker = std::thread::spawn(move || std::fs::write(&worker_pid, "4242\n"));
+        worker.join().unwrap().unwrap();
+
+        // Joined, so the worker has ended
+        assert!(wait_for_pid(&pid, || true), "a cook that ended after writing its pid is ready for its deadline");
+        assert!(!wait_for_live_pid(&pid, || true), "a cook that has ended is not running to be stopped");
+    }
+
     /// One test for all three stops, in this order: a cook past its deadline is ended with the
     /// deadline error, a canceled cook is ended and reaped, and once the app closes, every later cook
     /// stops as well. The app-closing flag is process-global, so it must stay last. Each cook is
@@ -456,20 +483,19 @@ mod tests {
         let started = Instant::now();
         let (worker_dir, worker_pid) = (dir.path().to_path_buf(), pid.clone());
         let worker = std::thread::spawn(move || invoke(hanging_cook(&worker_pid), &worker_dir, budget, &AtomicBool::new(false), DEADLINE));
-        let ready = wait_for_pid(&pid, &worker);
         let result = worker.join().unwrap();
 
-        assert!(ready, "the cook did not write its pid while it was running");
         let error = result.unwrap_err().to_string();
         assert!(error.contains(&format!("did not finish within {DEADLINE:?}")), "{error}");
         assert!(started.elapsed() < DEADLINE + SLACK, "the deadline took {:?}", started.elapsed());
+        assert!(pid_written(&pid), "the cook did not write its pid before the deadline ended it");
         assert_reaped(&pid);
 
         let pid = dir.path().join("canceled.pid");
         let canceled = Arc::new(AtomicBool::new(false));
         let (worker_dir, worker_pid, worker_canceled) = (dir.path().to_path_buf(), pid.clone(), Arc::clone(&canceled));
         let worker = std::thread::spawn(move || invoke(hanging_cook(&worker_pid), &worker_dir, budget, &worker_canceled, COOK_DEADLINE));
-        let ready = wait_for_pid(&pid, &worker);
+        let ready = wait_for_live_pid(&pid, || worker.is_finished());
 
         canceled.store(true, Ordering::Relaxed);
         let result = worker.join().unwrap();
@@ -482,7 +508,7 @@ mod tests {
         let pid = dir.path().join("closing.pid");
         let (worker_dir, worker_pid) = (dir.path().to_path_buf(), pid.clone());
         let worker = std::thread::spawn(move || invoke(hanging_cook(&worker_pid), &worker_dir, budget, &AtomicBool::new(false), COOK_DEADLINE));
-        let ready = wait_for_pid(&pid, &worker);
+        let ready = wait_for_live_pid(&pid, || worker.is_finished());
 
         stop_running_cooks();
         let result = worker.join().unwrap();
